@@ -1,5 +1,6 @@
 import os
 import shutil
+import subprocess
 import uuid
 import asyncio
 from typing import List, Optional, Callable, Dict, Any
@@ -62,6 +63,10 @@ class AuthorizedExtractorAdapter(BasePlatformAdapter):
             "no_warnings": True,
             "no_color": True,
             "cachedir": False,
+            "concurrent_fragment_downloads": 8,
+            "retries": 10,
+            "fragment_retries": 10,
+            "file_access_retries": 3,
             "max_filesize": settings.MAX_DOWNLOAD_SIZE_BYTES,
             "nocheckcertificate": False,
             # Strict compliance: do not bypass DRM, do not use external cookies
@@ -135,7 +140,8 @@ class AuthorizedExtractorAdapter(BasePlatformAdapter):
                 )
 
         seen_resolutions = set()
-        for f in raw_formats:
+        # Iterate highest-ranked / direct range formats first so sized HTTPS streams beat un-sized HLS manifests
+        for f in reversed(raw_formats):
             fmt_id = str(f.get("format_id", ""))
             vcodec = f.get("vcodec")
             acodec = f.get("acodec")
@@ -148,9 +154,9 @@ class AuthorizedExtractorAdapter(BasePlatformAdapter):
 
             if has_video:
                 res_str = f"{height}p" if height else f.get("format_note") or "Standard"
-                # Avoid duplicate identical resolutions
+                # Deduplicate identical resolution + container pairs (highest-ranked stream already kept first)
                 res_key = (res_str, ext)
-                if res_key in seen_resolutions and len(video_formats) > 8:
+                if res_key in seen_resolutions:
                     continue
                 seen_resolutions.add(res_key)
 
@@ -158,6 +164,8 @@ class AuthorizedExtractorAdapter(BasePlatformAdapter):
                 quality_label = f"{res_str} ({ext.upper()})"
                 if height and height >= 2160:
                     quality_label = f"4K Ultra HD ({height}p)"
+                elif height and height >= 1440:
+                    quality_label = f"2K QHD ({height}p)"
                 elif height and height >= 1080:
                     quality_label = f"Full HD ({height}p)"
                 elif height and height >= 720:
@@ -245,93 +253,184 @@ class AuthorizedExtractorAdapter(BasePlatformAdapter):
         os.makedirs(os.path.dirname(output_path), exist_ok=True)
         loop = asyncio.get_running_loop()
 
-        def _progress_hook(d: Dict[str, Any]):
-            if not progress_callback:
-                return
-            status = d.get("status")
-            if status == "downloading":
-                total_bytes = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
-                downloaded = d.get("downloaded_bytes") or 0
-                speed = d.get("speed")
-                eta = d.get("eta")
-                prog = (downloaded / total_bytes * 100) if total_bytes else 40.0
-                progress_callback({
-                    "status": "Downloading",
-                    "progress": min(95.0, prog),
-                    "speed": speed,
-                    "eta": eta,
-                    "fileSize": downloaded,
-                })
-            elif status == "finished":
-                progress_callback({
-                    "status": "Processing",
-                    "progress": 98.0,
-                })
+        def _make_progress_hook(start_pct: float = 0.0, end_pct: float = 95.0, base_bytes: int = 0):
+            def _hook(d: Dict[str, Any]):
+                if not progress_callback:
+                    return
+                status = d.get("status")
+                if status == "downloading":
+                    total_bytes = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+                    downloaded = d.get("downloaded_bytes") or 0
+                    speed = d.get("speed")
+                    eta = d.get("eta")
+                    ratio = (downloaded / total_bytes) if total_bytes else 0.4
+                    prog = start_pct + min(1.0, ratio) * (end_pct - start_pct)
+                    progress_callback({
+                        "status": "Downloading",
+                        "progress": round(min(96.0, prog), 1),
+                        "speed": speed,
+                        "eta": eta,
+                        "fileSize": base_bytes + downloaded,
+                    })
+                elif status == "finished" and end_pct >= 95.0:
+                    progress_callback({
+                        "status": "Processing",
+                        "progress": 98.0,
+                    })
+            return _hook
 
         base_path = os.path.splitext(output_path)[0]
-        outtmpl = f"{base_path}.%(ext)s"
-
-        extra_opts: Dict[str, Any] = {
-            "outtmpl": outtmpl,
-            "progress_hooks": [_progress_hook],
-        }
+        parent_dir = os.path.dirname(output_path)
+        base_name = os.path.basename(base_path)
+        target_ext = (selected_format or "mp4").lstrip(".").lower()
+        target_file = f"{base_path}.{target_ext}"
 
         has_ffmpeg = bool(
             settings.FFMPEG_PATH and (os.path.exists(settings.FFMPEG_PATH) or shutil.which(settings.FFMPEG_PATH))
         )
+        is_audio_only = extract_audio_only or target_ext in {"mp3", "m4a", "wav"}
 
-        # Target format selection: merge with FFmpeg when available, otherwise use direct single-file stream
-        if extract_audio_only or (selected_format and selected_format in {"mp3", "m4a", "wav"}):
-            extra_opts["format"] = f"{format_id}/bestaudio/best" if format_id else "bestaudio/best"
-            if has_ffmpeg:
-                extra_opts["postprocessors"] = [{
-                    "key": "FFmpegExtractAudio",
-                    "preferredcodec": selected_format or "mp3",
-                    "preferredquality": "320",
-                }]
-        else:
-            if has_ffmpeg:
-                extra_opts["format"] = f"{format_id}+bestaudio/best" if format_id else "bestvideo+bestaudio/best"
-                extra_opts["merge_output_format"] = selected_format or "mp4"
-            else:
-                extra_opts["format"] = (
-                    f"{format_id}/best[vcodec!=none][acodec!=none]/best"
-                    if format_id
-                    else "best[vcodec!=none][acodec!=none]/best"
-                )
+        def _find_matching_file(prefix: str) -> Optional[str]:
+            for fname in os.listdir(parent_dir):
+                if fname.startswith(prefix) and not fname.endswith((".part", ".ytdl")):
+                    return os.path.join(parent_dir, fname)
+            return None
 
-        ydl_opts = self._get_ydl_opts(extra_opts)
+        def _cleanup_prefix(prefix: str, keep: Optional[str] = None):
+            for fname in os.listdir(parent_dir):
+                full = os.path.join(parent_dir, fname)
+                if fname.startswith(prefix) and full != keep:
+                    try:
+                        os.remove(full)
+                    except OSError:
+                        pass
 
-        def _run_download():
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(url, download=True)
-                filename = ydl.prepare_filename(info)
+        def _run_download() -> str:
+            # 1. Audio-only or serverless (no FFmpeg) single-pass download
+            if is_audio_only or not has_ffmpeg:
+                extra_opts: Dict[str, Any] = {
+                    "outtmpl": f"{base_path}.%(ext)s",
+                    "progress_hooks": [_make_progress_hook(0.0, 95.0)],
+                }
+                if is_audio_only:
+                    extra_opts["format"] = f"{format_id}/bestaudio/best" if format_id else "bestaudio/best"
+                    if has_ffmpeg:
+                        extra_opts["postprocessors"] = [{
+                            "key": "FFmpegExtractAudio",
+                            "preferredcodec": target_ext,
+                            "preferredquality": "320",
+                        }]
+                else:
+                    extra_opts["format"] = (
+                        f"{format_id}/best[vcodec!=none][acodec!=none]/best"
+                        if format_id
+                        else "best[vcodec!=none][acodec!=none]/best"
+                    )
 
-                # Check audio extracted file
-                if extract_audio_only:
-                    target_ext = selected_format or "mp3"
-                    candidate = f"{base_path}.{target_ext}"
-                    if os.path.exists(candidate):
-                        return candidate
-                    candidate2 = f"{os.path.splitext(filename)[0]}.{target_ext}"
-                    if os.path.exists(candidate2):
-                        return candidate2
+                with yt_dlp.YoutubeDL(self._get_ydl_opts(extra_opts)) as ydl:
+                    info = ydl.extract_info(url, download=True)
+                    filename = ydl.prepare_filename(info)
 
-                # Check merged target format file (e.g. .mp4)
-                target_file = f"{base_path}.{selected_format or 'mp4'}"
                 if os.path.exists(target_file):
                     return target_file
-
+                candidate = f"{os.path.splitext(filename)[0]}.{target_ext}"
+                if os.path.exists(candidate):
+                    return candidate
                 if os.path.exists(filename):
                     return filename
+                found = _find_matching_file(base_name)
+                return found or output_path
 
-                # Look for matching base in parent directory
-                parent = os.path.dirname(output_path)
-                base_name = os.path.basename(base_path)
-                for f in os.listdir(parent):
-                    if f.startswith(base_name):
-                        return os.path.join(parent, f)
-                return output_path
+            # 2. Two-stage fresh-URL video + audio download & lossless FFmpeg mux
+            # Extracting audio in a fresh session AFTER video completes prevents stale-URL 403 errors on large 4K streams.
+            video_file: Optional[str] = None
+            audio_file: Optional[str] = None
+            try:
+                video_opts = self._get_ydl_opts({
+                    "format": f"{format_id}/bestvideo/best" if format_id else "bestvideo/best",
+                    "outtmpl": f"{base_path}.fvideo.%(ext)s",
+                    "progress_hooks": [_make_progress_hook(0.0, 86.0)],
+                })
+                with yt_dlp.YoutubeDL(video_opts) as ydl_v:
+                    v_info = ydl_v.extract_info(url, download=True)
+                    prepared_v = ydl_v.prepare_filename(v_info)
+                    video_file = prepared_v if os.path.exists(prepared_v) else _find_matching_file(f"{base_name}.fvideo.")
+
+                if not video_file or not os.path.exists(video_file):
+                    raise RuntimeError("Video stream download did not produce an output file.")
+
+                video_size = os.path.getsize(video_file)
+                v_has_audio = v_info.get("acodec") not in (None, "none")
+
+                if v_has_audio:
+                    if os.path.splitext(video_file)[1].lstrip(".").lower() == target_ext:
+                        os.replace(video_file, target_file)
+                        return target_file
+                    if progress_callback:
+                        progress_callback({"status": "Processing", "progress": 98.0})
+                    subprocess.run(
+                        [settings.FFMPEG_PATH, "-y", "-i", video_file, "-c", "copy", target_file],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        check=True,
+                    )
+                    return target_file
+
+                # Fresh YoutubeDL session so the audio CDN token is 0 seconds old
+                audio_fmt = (
+                    "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio/best"
+                    if target_ext == "mp4"
+                    else "bestaudio/best"
+                )
+                audio_opts = self._get_ydl_opts({
+                    "format": audio_fmt,
+                    "outtmpl": f"{base_path}.faudio.%(ext)s",
+                    "progress_hooks": [_make_progress_hook(86.0, 96.0, base_bytes=video_size)],
+                })
+                with yt_dlp.YoutubeDL(audio_opts) as ydl_a:
+                    a_info = ydl_a.extract_info(url, download=True)
+                    prepared_a = ydl_a.prepare_filename(a_info)
+                    audio_file = prepared_a if os.path.exists(prepared_a) else _find_matching_file(f"{base_name}.faudio.")
+
+                if not audio_file or not os.path.exists(audio_file):
+                    raise RuntimeError("Audio stream download did not produce an output file.")
+
+                if progress_callback:
+                    progress_callback({"status": "Processing", "progress": 98.0})
+
+                mux_cmd = [
+                    settings.FFMPEG_PATH, "-y",
+                    "-i", video_file,
+                    "-i", audio_file,
+                    "-c:v", "copy",
+                    "-c:a", "copy",
+                ]
+                if target_ext == "mp4":
+                    mux_cmd.extend(["-movflags", "+faststart"])
+                mux_cmd.append(target_file)
+
+                proc = subprocess.run(mux_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                if proc.returncode != 0:
+                    # Fallback: transcode audio track to container-compatible codec while keeping lossless video copy
+                    fallback_acodec = "libopus" if target_ext == "webm" else "aac"
+                    fallback_cmd = [
+                        settings.FFMPEG_PATH, "-y",
+                        "-i", video_file,
+                        "-i", audio_file,
+                        "-c:v", "copy",
+                        "-c:a", fallback_acodec,
+                        target_file,
+                    ]
+                    proc2 = subprocess.run(fallback_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                    if proc2.returncode != 0:
+                        err_detail = proc2.stderr.decode("utf-8", errors="ignore")[-400:]
+                        raise RuntimeError(f"FFmpeg muxing failed: {err_detail}")
+
+                return target_file
+            finally:
+                _cleanup_prefix(f"{base_name}.fvideo.")
+                _cleanup_prefix(f"{base_name}.faudio.")
+                _cleanup_prefix(f"{base_name}.", keep=target_file if os.path.exists(target_file) else None)
 
         final_path = await loop.run_in_executor(None, _run_download)
         return final_path
