@@ -233,10 +233,14 @@ class DirectMediaAdapter(BasePlatformAdapter):
                 cmd.extend(["-c:a", "pcm_s16le"])
             cmd.append(final_audio_path)
 
-            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            if proc.returncode != 0:
-                logger.error(f"FFmpeg error: {proc.stderr.decode('utf-8', errors='ignore')}")
-                # Fallback to raw file
+            try:
+                proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                if proc.returncode != 0:
+                    logger.error(f"FFmpeg error: {proc.stderr.decode('utf-8', errors='ignore')}")
+                    os.rename(raw_temp_path, output_path)
+                    return output_path
+            except (FileNotFoundError, OSError) as e:
+                logger.warning(f"FFmpeg binary unavailable ({e}); returning raw stream.")
                 os.rename(raw_temp_path, output_path)
                 return output_path
 

@@ -186,7 +186,7 @@ export function UrlInput({ onAnalyzed }: UrlInputProps) {
         {/* Quick sample link chip */}
         <button
           type="button"
-          onClick={() => setValue("url", "https://archive.org/details/test_video", { shouldValidate: true })}
+          onClick={() => setValue("url", "https://archive.org/details/ElephantsDream", { shouldValidate: true })}
           className="font-mono text-[11px] text-[#74777C] dark:text-[#A0A4A7] hover:text-[#17191C] dark:hover:text-[#F4F4F0] underline underline-offset-2 transition-colors cursor-pointer"
         >
           Sample: Archive.org public stream

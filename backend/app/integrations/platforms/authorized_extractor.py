@@ -1,4 +1,5 @@
 import os
+import shutil
 import uuid
 import asyncio
 from typing import List, Optional, Callable, Dict, Any
@@ -15,6 +16,11 @@ try:
     HAS_YTDLP = True
 except ImportError:
     HAS_YTDLP = False
+
+class UpstreamAccessRestrictedError(Exception):
+    """Raised when the upstream platform blocks cloud IPs, requires login, or enforces DRM."""
+    pass
+
 
 class AuthorizedExtractorAdapter(BasePlatformAdapter):
     """
@@ -55,12 +61,14 @@ class AuthorizedExtractorAdapter(BasePlatformAdapter):
             "quiet": True,
             "no_warnings": True,
             "no_color": True,
-            "ffmpeg_location": settings.FFMPEG_PATH,
+            "cachedir": False,
             "max_filesize": settings.MAX_DOWNLOAD_SIZE_BYTES,
             "nocheckcertificate": False,
             # Strict compliance: do not bypass DRM, do not use external cookies
             "extract_flat": False,
         }
+        if settings.FFMPEG_PATH and (os.path.exists(settings.FFMPEG_PATH) or shutil.which(settings.FFMPEG_PATH)):
+            opts["ffmpeg_location"] = settings.FFMPEG_PATH
         if extra:
             opts.update(extra)
         return opts
@@ -80,10 +88,20 @@ class AuthorizedExtractorAdapter(BasePlatformAdapter):
             info = await loop.run_in_executor(None, _extract)
         except Exception as e:
             err_msg = str(e)
-            if "DRM" in err_msg.upper() or "PROTECTED" in err_msg.upper():
-                raise ValueError("This media is DRM-protected. Vidoqra strictly prohibits DRM circumvention.")
-            if "PRIVATE" in err_msg.upper() or "SIGN IN" in err_msg.upper():
-                raise ValueError("This media requires private authentication or account login. Access denied.")
+            upper_err = err_msg.upper()
+            if "DRM" in upper_err or "PROTECTED" in upper_err:
+                raise UpstreamAccessRestrictedError(
+                    "This media is DRM-protected. Vidoqra strictly prohibits DRM circumvention."
+                )
+            if "NOT A BOT" in upper_err or "BOT" in upper_err and "SIGN IN" in upper_err:
+                raise UpstreamAccessRestrictedError(
+                    "The upstream platform blocked automated extraction from Vercel's shared cloud datacenter IP. "
+                    "Use Internet Archive (archive.org), SoundCloud, or direct MP4/MP3 links on Vercel, or run the backend on a local/dedicated host."
+                )
+            if "PRIVATE" in upper_err or "SIGN IN" in upper_err or "LOGGED-IN" in upper_err:
+                raise UpstreamAccessRestrictedError(
+                    "This media requires account login or private authentication on the source platform. Access denied."
+                )
             raise ValueError(f"Unable to analyze media source: {err_msg}")
 
         if not info:
@@ -258,18 +276,29 @@ class AuthorizedExtractorAdapter(BasePlatformAdapter):
             "progress_hooks": [_progress_hook],
         }
 
-        # Target format selection: if video format has no audio, yt-dlp merges with bestaudio automatically
+        has_ffmpeg = bool(
+            settings.FFMPEG_PATH and (os.path.exists(settings.FFMPEG_PATH) or shutil.which(settings.FFMPEG_PATH))
+        )
+
+        # Target format selection: merge with FFmpeg when available, otherwise use direct single-file stream
         if extract_audio_only or (selected_format and selected_format in {"mp3", "m4a", "wav"}):
-            extra_opts["format"] = "bestaudio/best"
-            extra_opts["postprocessors"] = [{
-                "key": "FFmpegExtractAudio",
-                "preferredcodec": selected_format or "mp3",
-                "preferredquality": "320",
-            }]
+            extra_opts["format"] = f"{format_id}/bestaudio/best" if format_id else "bestaudio/best"
+            if has_ffmpeg:
+                extra_opts["postprocessors"] = [{
+                    "key": "FFmpegExtractAudio",
+                    "preferredcodec": selected_format or "mp3",
+                    "preferredquality": "320",
+                }]
         else:
-            # If user picked a specific video format, combine with bestaudio if needed
-            extra_opts["format"] = f"{format_id}+bestaudio/best" if format_id else "bestvideo+bestaudio/best"
-            extra_opts["merge_output_format"] = selected_format or "mp4"
+            if has_ffmpeg:
+                extra_opts["format"] = f"{format_id}+bestaudio/best" if format_id else "bestvideo+bestaudio/best"
+                extra_opts["merge_output_format"] = selected_format or "mp4"
+            else:
+                extra_opts["format"] = (
+                    f"{format_id}/best[vcodec!=none][acodec!=none]/best"
+                    if format_id
+                    else "best[vcodec!=none][acodec!=none]/best"
+                )
 
         ydl_opts = self._get_ydl_opts(extra_opts)
 

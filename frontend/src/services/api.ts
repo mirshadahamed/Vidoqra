@@ -20,7 +20,7 @@ export function getApiBase(): string {
     // automatically connect to your deployed Vercel backend API.
     const host = window.location.hostname
     if (host !== "localhost" && host !== "127.0.0.1") {
-      return "https://vidoqra.vercel.app"
+      return "https://vidoqra-api.vercel.app"
     }
   }
 
