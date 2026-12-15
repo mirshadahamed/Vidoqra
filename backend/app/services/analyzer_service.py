@@ -17,12 +17,19 @@ class AnalyzerService:
         if not is_safe:
             raise ValueError(f"Security check failed: {error_reason}")
 
-        # 2. Platform Identification
+        # 2. Platform Identification (with dynamic HTTP header probe fallback for attachment/CDN media endpoints)
         adapter = platform_registry.get_adapter(url)
         if not adapter:
+            for candidate in platform_registry._adapters:
+                if getattr(candidate, "platform_id", None) == "direct_media" and hasattr(candidate, "probe_dynamic_url"):
+                    if await candidate.probe_dynamic_url(url):
+                        adapter = candidate
+                    break
+
+        if not adapter:
             raise ValueError(
-                "Unsupported source. Vidoqra currently supports direct media links (MP4, WebM, M4A, etc.), "
-                "Internet Archive items (archive.org), and authorized media platforms where access is permitted."
+                "Unsupported source. Vidoqra currently supports direct media links (MP4, WebM, MKV, MP3, M4A, etc.), "
+                "dynamic HTTP video/audio attachments, Internet Archive items (archive.org), and authorized media platforms."
             )
 
         # 3. Retrieve Authentic Metadata & Formats

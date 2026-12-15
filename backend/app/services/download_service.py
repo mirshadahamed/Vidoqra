@@ -22,6 +22,8 @@ class DownloadService:
     async def create_job(self, req: CreateDownloadRequest, guest_session_id: str) -> DownloadJobResponse:
         job_id = f"job_{uuid.uuid4().hex[:12]}"
         adapter = platform_registry.get_adapter(req.sourceUrl)
+        if not adapter and req.formatId and req.formatId.startswith("direct-"):
+            adapter = next((a for a in platform_registry._adapters if a.platform_id == "direct_media"), None)
         source_name = adapter.platform_name if adapter else "Media Source"
 
         job = DownloadJobModel(
@@ -121,6 +123,8 @@ class DownloadService:
             await event_bus.publish_job_update({"jobId": job_id, "status": "Downloading", "progress": 5.0})
 
             adapter = platform_registry.get_adapter(source_url)
+            if not adapter and format_id and format_id.startswith("direct-"):
+                adapter = next((a for a in platform_registry._adapters if a.platform_id == "direct_media"), None)
             if not adapter:
                 raise ValueError("No suitable adapter found for source URL.")
 

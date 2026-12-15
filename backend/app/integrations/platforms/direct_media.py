@@ -5,7 +5,7 @@ import httpx
 import uuid
 import subprocess
 import json
-from urllib.parse import urlparse
+from urllib.parse import urlparse, unquote
 from typing import List, Optional, Callable, Dict, Any
 from datetime import datetime, timezone
 from backend.app.integrations.base import BasePlatformAdapter
@@ -30,6 +30,26 @@ DIRECT_EXTENSIONS = {
     "aac": "audio/aac",
 }
 
+MIME_TO_EXT = {
+    "video/mp4": "mp4",
+    "video/webm": "webm",
+    "video/x-matroska": "mkv",
+    "video/matroska": "mkv",
+    "video/quicktime": "mov",
+    "video/x-msvideo": "avi",
+    "video/avi": "avi",
+    "video/x-m4v": "m4v",
+    "audio/mpeg": "mp3",
+    "audio/mp3": "mp3",
+    "audio/mp4": "m4a",
+    "audio/x-m4a": "m4a",
+    "audio/wav": "wav",
+    "audio/x-wav": "wav",
+    "audio/ogg": "ogg",
+    "audio/flac": "flac",
+    "audio/aac": "aac",
+}
+
 DEFAULT_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
     "Accept": "*/*",
@@ -40,7 +60,13 @@ class DirectMediaAdapter(BasePlatformAdapter):
     platform_name = "Direct Media Stream"
     is_direct = True
 
+    def __init__(self):
+        # Cache of header-verified dynamic media URLs -> {"ext": str, "title": str, "filesize": Optional[int]}
+        self._dynamic_media_cache: Dict[str, Dict[str, Any]] = {}
+
     def can_handle(self, url: str) -> bool:
+        if url in self._dynamic_media_cache:
+            return True
         try:
             parsed = urlparse(url)
             path = parsed.path.lower()
@@ -50,6 +76,90 @@ class DirectMediaAdapter(BasePlatformAdapter):
             return False
         except Exception:
             return False
+
+    @staticmethod
+    def _parse_content_disposition_filename(header_val: Optional[str]) -> Optional[str]:
+        if not header_val:
+            return None
+        # RFC 5987 filename*=UTF-8''...
+        star_match = re.search(r"filename\*\s*=\s*(?:UTF-8''|utf-8'')([^;\r\n]+)", header_val)
+        if star_match:
+            return unquote(star_match.group(1).strip().strip('"'))
+        reg_match = re.search(r'filename\s*=\s*"([^"]+)"', header_val)
+        if reg_match:
+            return reg_match.group(1).strip()
+        bare_match = re.search(r'filename\s*=\s*([^;\r\n]+)', header_val)
+        if bare_match:
+            return bare_match.group(1).strip().strip('"')
+        return None
+
+    async def probe_dynamic_url(self, url: str) -> bool:
+        """
+        Safely inspect HTTP response headers (reading 0 body bytes) for dynamic attachment/CDN URLs
+        that do not end with a static media extension in the URL path.
+        Raises ValueError with an explicit reason if the URL is a .torrent file.
+        """
+        await self.validate_access(url)
+        try:
+            async with httpx.AsyncClient(headers=DEFAULT_HEADERS, timeout=10.0, follow_redirects=True) as client:
+                async with client.stream("GET", url) as resp:
+                    # Re-validate final redirect target against SSRF
+                    final_url = str(resp.url)
+                    if final_url != url:
+                        safe, err = validate_url_security(final_url)
+                        if not safe:
+                            raise ValueError(f"Redirect target failed security check: {err}")
+
+                    if resp.status_code >= 400:
+                        return False
+
+                    raw_ct = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                    cd_header = resp.headers.get("Content-Disposition")
+                    cd_filename = self._parse_content_disposition_filename(cd_header)
+                    cl_header = resp.headers.get("Content-Length")
+                    file_size = int(cl_header) if cl_header and cl_header.isdigit() else None
+
+                    # Explicitly detect BitTorrent (.torrent) attachment files
+                    if raw_ct in ("application/x-bittorrent", "application/bittorrent") or (
+                        cd_filename and cd_filename.lower().endswith(".torrent")
+                    ):
+                        raise ValueError(
+                            "This link is a BitTorrent (.torrent) metadata file, not a direct video or audio stream. "
+                            "Vidoqra only processes HTTP/HTTPS media streams — open .torrent files in a BitTorrent client for authorized content."
+                        )
+
+                    detected_ext: Optional[str] = None
+                    detected_title: Optional[str] = None
+
+                    if cd_filename:
+                        name, ext = os.path.splitext(os.path.basename(cd_filename))
+                        clean_ext = ext.lstrip(".").lower()
+                        if clean_ext in DIRECT_EXTENSIONS:
+                            detected_ext = clean_ext
+                            detected_title = name.replace("_", " ").strip() or "Direct Media File"
+
+                    if not detected_ext and raw_ct in MIME_TO_EXT:
+                        detected_ext = MIME_TO_EXT[raw_ct]
+
+                    if not detected_ext and raw_ct.startswith(("video/", "audio/")):
+                        sub = raw_ct.split("/", 1)[1].replace("x-", "")
+                        detected_ext = sub if sub in DIRECT_EXTENSIONS else ("mp3" if raw_ct.startswith("audio/") else "mp4")
+
+                    if detected_ext:
+                        if not detected_title:
+                            _, fallback_title = self._extract_ext_and_title(final_url)
+                            detected_title = fallback_title
+                        self._dynamic_media_cache[url] = {
+                            "ext": detected_ext,
+                            "title": detected_title,
+                            "filesize": file_size,
+                        }
+                        return True
+        except ValueError:
+            raise
+        except Exception as e:
+            logger.debug(f"Dynamic media header probe did not match {url}: {e}")
+        return False
 
     async def validate_access(self, url: str) -> bool:
         safe, err = validate_url_security(url)
@@ -69,24 +179,31 @@ class DirectMediaAdapter(BasePlatformAdapter):
 
     async def get_metadata(self, url: str) -> MediaMetadata:
         await self.validate_access(url)
-        ext, title = self._extract_ext_and_title(url)
+        cached = self._dynamic_media_cache.get(url)
+        if cached:
+            ext = cached["ext"]
+            title = cached["title"]
+            file_size: Optional[int] = cached.get("filesize")
+        else:
+            ext, title = self._extract_ext_and_title(url)
+            file_size = None
         is_audio = ext in {"mp3", "m4a", "wav", "ogg", "flac", "aac"}
 
-        file_size: Optional[int] = None
         duration: Optional[float] = None
         width: Optional[int] = None
         height: Optional[int] = None
 
-        # Safe HTTP HEAD to probe headers
-        try:
-            async with httpx.AsyncClient(headers=DEFAULT_HEADERS, timeout=10.0, follow_redirects=True) as client:
-                resp = await client.head(url)
-                if resp.status_code < 400:
-                    cl = resp.headers.get("Content-Length")
-                    if cl and cl.isdigit():
-                        file_size = int(cl)
-        except Exception as e:
-            logger.warning(f"Could not retrieve Content-Length for {url}: {e}")
+        # Safe HTTP HEAD to probe headers if not already probed
+        if file_size is None and not cached:
+            try:
+                async with httpx.AsyncClient(headers=DEFAULT_HEADERS, timeout=10.0, follow_redirects=True) as client:
+                    resp = await client.head(url)
+                    if resp.status_code < 400:
+                        cl = resp.headers.get("Content-Length")
+                        if cl and cl.isdigit():
+                            file_size = int(cl)
+            except Exception as e:
+                logger.warning(f"Could not retrieve Content-Length for {url}: {e}")
 
         # If size exceeds max limit, warn early
         if file_size and file_size > settings.MAX_DOWNLOAD_SIZE_BYTES:

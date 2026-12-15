@@ -31,3 +31,16 @@ def test_platform_registry_routing():
     adapter3 = platform_registry.get_adapter("https://myrandompersonalblog12345.com/post")
     assert adapter3 is None or adapter3.platform_id == "authorized_extractor"
 
+
+def test_content_disposition_filename_parsing():
+    fname = DirectMediaAdapter._parse_content_disposition_filename(
+        'attachment; filename="Lecture Recording 1080p.mkv"'
+    )
+    assert fname == "Lecture Recording 1080p.mkv"
+
+    utf8_fname = DirectMediaAdapter._parse_content_disposition_filename(
+        "attachment; filename*=UTF-8''Sample%20Clip.mp4"
+    )
+    assert utf8_fname == "Sample Clip.mp4"
+
+
